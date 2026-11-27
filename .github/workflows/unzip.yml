@@ -1,0 +1,81 @@
+name: Extract ZIP Archives
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Safely extract repository ZIP files
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          import json
+
+          root = Path(".").resolve()
+          out_root = root / "extracted"
+          out_root.mkdir(exist_ok=True)
+          report = []
+
+          archives = sorted(p for p in root.glob("*.zip") if p.is_file())
+          if not archives:
+              raise SystemExit("No ZIP archives found in repository root.")
+
+          MAX_TOTAL = 500 * 1024 * 1024
+          MAX_FILES = 30000
+
+          for archive in archives:
+              folder = out_root / archive.stem
+              folder.mkdir(parents=True, exist_ok=True)
+              total = 0
+              count = 0
+              with ZipFile(archive) as zf:
+                  for info in zf.infolist():
+                      name = info.filename.replace("\\\\", "/")
+                      target = (folder / name).resolve()
+                      if target != folder.resolve() and folder.resolve() not in target.parents:
+                          raise ValueError(f"Unsafe ZIP path in {archive.name}: {info.filename}")
+                      if info.is_dir():
+                          target.mkdir(parents=True, exist_ok=True)
+                          continue
+                      total += info.file_size
+                      count += 1
+                      if total > MAX_TOTAL or count > MAX_FILES:
+                          raise ValueError(f"Archive exceeds extraction limits: {archive.name}")
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      with zf.open(info) as src, target.open("wb") as dst:
+                          while True:
+                              chunk = src.read(1024 * 1024)
+                              if not chunk:
+                                  break
+                              dst.write(chunk)
+              report.append({
+                  "archive": archive.name,
+                  "files_extracted": count,
+                  "uncompressed_bytes": total,
+                  "destination": str(folder.relative_to(root))
+              })
+
+          (out_root / "manifest.json").write_text(
+              json.dumps(report, indent=2), encoding="utf-8"
+          )
+          print(json.dumps(report, indent=2))
+          PY
+
+      - name: Commit extracted files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add extracted/
+          git diff --cached --quiet || git commit -m "Extract source archives"
+          git push
